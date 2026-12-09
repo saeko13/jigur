@@ -2,6 +2,7 @@
 <meta name="claude:search" content="Mongolian crossword puzzle game for 10th grade Social Studies. Pick one of six chapters, generate intersecting crosswords and solve them with timer, score and hints.">
 <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;700;900&display=swap" rel="stylesheet">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
 <style>:root{box-sizing:border-box;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px);--bg:#eef0ff;--fg:#1e1b4b}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#17153a;--fg:#eef0ff}}:root[data-theme=dark]{--bg:#17153a;--fg:#eef0ff}body{background:var(--bg);color:var(--fg);font-family:Nunito,system-ui,sans-serif}</style></head><body><div id="root"></div><script>"use strict";
@@ -217,10 +218,108 @@ function Game({ puzzle }) {
                 w.answer.length,
                 ")"))))));
 }
+const T = "([А-ЯЁӨҮ][а-яёөү]+(?: [а-яёөү]+)?)";
+const SKIP = /^(Энэ|Энэхүү|Тэр|Эдгээр|Эдгээрийн|Ийм|Иймд|Мөн|Харин|Тиймээс|Тухайлбал|Үүнд|Хэрэв|Бид|Та|Тэд|Нөгөө|Нэг)( |$)/;
+const RULES = [`^${T} гэдэг нь (.+)$`, `^${T} гэж (.+?) ?(?:хэлнэ|нэрлэнэ)\\.$`, `^${T} нь (.+ юм)\\.$`].map(r => new RegExp(r));
+// Хуучин фонтын кодчиллыг кирилл болгоно (ü→ь, ç→з гэх мэт)
+const LEGACY = { "ª": "Ө", "º": "ө", "¯": "Ү", "¿": "ү", "¨": "Ё", "¸": "ё" };
+const decode = (t) => t.replace(/[À-ÿªº¯¿¨¸]/g, c => LEGACY[c] || String.fromCharCode(c.charCodeAt(0) + 0x350));
+// Дүрэмд суурилсан түүвэр. Дараа нь AI-аар солих боломжтой.
+function extractEntries(text) {
+    const found = new Map();
+    for (const raw of decode(text).replace(/\s+/g, " ").split(/(?<=[.!?])\s+/)) {
+        const s = raw.replace(/^[^А-ЯЁӨҮ]+/, "");
+        for (const rule of RULES) {
+            const m = s.match(rule);
+            if (!m || SKIP.test(m[1]))
+                continue;
+            const answer = m[1].replace(/ /g, "").toUpperCase();
+            const stem = m[1].split(" ")[0].slice(0, 5);
+            const clue = m[2].replace(new RegExp(stem + "[а-яёөү]*", "gi"), "…").replace(/[=;"]/g, "").trim();
+            if (answer.length >= 3 && answer.length <= 14 && clue.length >= 20 && clue.length <= 220 && !found.has(answer))
+                found.set(answer, clue);
+            break;
+        }
+    }
+    return [...found].map(([answer, clue]) => ({ answer, clue }));
+}
+const RANGES = [[4, 26], [27, 48], [49, 72], [73, 96], [97, 118], [119, 141]];
+const toText = (list) => list.map(e => e.answer + "=" + e.clue).join("\n");
+const parse = (t) => t.split("\n").map(l => l.split("="))
+    .map(([a, ...c]) => ({ answer: a.trim().toUpperCase(), clue: c.join("=").trim() }))
+    .filter(e => /^[А-ЯЁӨҮ]{2,16}$/.test(e.answer) && e.clue);
+function BookImport({ onSave, onClear }) {
+    const [msg, setMsg] = useState("");
+    const [texts, setTexts] = useState({});
+    const read = async (file) => {
+        if (!file)
+            return;
+        try {
+            setTexts({});
+            pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+            const doc = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+            const pages = [];
+            for (let n = 1; n <= doc.numPages; n++) {
+                setMsg(`Уншиж байна: ${n}/${doc.numPages}`);
+                const c = await (await doc.getPage(n)).getTextContent();
+                pages.push(c.items.map((i) => i.str + (i.hasEOL ? "\n" : "")).join(""));
+            }
+            // 148 хуудастай бол "Нийгэм судлал X"-ийн бүлгээр хуваана
+            const parts = doc.numPages === 148
+                ? RANGES.map(([a, b], i) => [i + 1, pages.slice(a - 1, b).join(" ")])
+                : [[7, pages.join(" ")]];
+            const out = {};
+            parts.forEach(([id, t]) => { const e = extractEntries(t); if (e.length)
+                out[id] = toText(e); });
+            setTexts(out);
+            setMsg(Object.keys(out).length ? "Үг, тайлбарыг шалгаж засаад хадгална уу." : "Тодорхойлолт олдсонгүй. Скан хийсэн зурагтай PDF байж магадгүй.");
+        }
+        catch (e) {
+            setMsg("PDF уншиж чадсангүй: " + String(e));
+        }
+    };
+    const save = () => {
+        const c = {};
+        Object.entries(texts).forEach(([id, t]) => { const e = parse(t); if (e.length >= 5)
+            c[+id] = e; });
+        if (!Object.keys(c).length)
+            return setMsg("Бүлэг бүрт дор хаяж 5 зөв мөр хэрэгтэй.");
+        onSave(c);
+        setMsg(`Хадгаллаа: ${Object.keys(c).length} бүлэг. 5-аас цөөн үгтэй бүлэг өөрчлөгдөөгүй.`);
+    };
+    return React.createElement("section", { className: "mt-8 rounded-2xl border-2 border-indigo-900 bg-white text-slate-900 p-5" },
+        React.createElement("h2", { className: "text-xl font-extrabold" }, "\u041D\u043E\u043C\u043E\u043E\u0441 \u0441\u04AF\u043B\u0436\u044D\u044D \u04AF\u04AF\u0441\u0433\u044D\u0445"),
+        React.createElement("p", { className: "mb-3" }, "PDF \u043D\u043E\u043C\u043E\u043E \u0441\u043E\u043D\u0433\u043E\u043D\u043E \u0443\u0443. \u0424\u0430\u0439\u043B \u0441\u0435\u0440\u0432\u0435\u0440\u0442 \u0438\u043B\u0433\u044D\u044D\u0433\u0434\u044D\u0445\u0433\u04AF\u0439."),
+        React.createElement("input", { type: "file", accept: "application/pdf", "aria-label": "PDF \u043D\u043E\u043C \u0441\u043E\u043D\u0433\u043E\u0445", onChange: e => read(e.target.files?.[0]) }),
+        React.createElement("p", { role: "status", className: "my-2 font-bold" }, msg),
+        Object.entries(texts).map(([id, t]) => React.createElement("label", { key: id, className: "block mb-3 font-bold" },
+            id === "7" ? "Миний ном" : id + "-р бүлэг",
+            " (",
+            parse(t).length,
+            " \u04AF\u0433)",
+            React.createElement("textarea", { className: "block w-full h-40 border rounded p-2 font-normal", value: t, onChange: e => setTexts({ ...texts, [id]: e.target.value }) }))),
+        React.createElement("div", { className: "flex flex-wrap gap-2" },
+            Object.keys(texts).length > 0 && React.createElement("button", { className: btn, onClick: save }, "\u0425\u0430\u0434\u0433\u0430\u043B\u0430\u0445"),
+            React.createElement("button", { className: btn, onClick: () => { onClear(); setTexts({}); setMsg("Жишээ үгс рүү буцлаа."); } }, "\u0416\u0438\u0448\u044D\u044D \u0440\u04AF\u04AF \u0431\u0443\u0446\u0430\u0445")));
+}
+const load = () => { try {
+    return JSON.parse(localStorage.getItem("nom-book") || "{}");
+}
+catch {
+    return {};
+} };
 function App() {
     const [chapter, setChapter] = useState(null);
     const [lists, setLists] = useState({});
     const [playing, setPlaying] = useState(null);
+    const [custom, setCustom] = useState(load);
+    const chapters = CHAPTERS.map(c => ({ ...c, words: custom[c.id] || c.words }));
+    if (custom[7])
+        chapters.push({ id: 7, title: "Миний ном", icon: "📖", words: custom[7] });
+    const update = (c) => { setCustom(c); setLists({}); try {
+        localStorage.setItem("nom-book", JSON.stringify(c));
+    }
+    catch { } };
     const list = chapter ? lists[chapter.id] || [] : [];
     const add = (c) => setLists(l => ({ ...l, [c.id]: [...(l[c.id] || []), generatePuzzle(c.words)] }));
     const open = (c) => { setChapter(c); setPlaying(null); if (!lists[c.id])
@@ -231,12 +330,13 @@ function App() {
             React.createElement("h1", { className: "text-4xl sm:text-5xl font-black" }, "\u041D\u043E\u043C\u044B\u043D \u04AF\u0433\u0438\u0439\u043D \u0441\u04AF\u043B\u0436\u044D\u044D"),
             React.createElement("p", { className: "mt-2 text-lg" }, "\u041D\u043E\u043C\u043E\u043E \u0441\u0443\u0434\u0430\u043B\u0436, \u043C\u044D\u0434\u043B\u044D\u0433\u044D\u044D \u04AF\u0433\u0438\u0439\u043D \u0441\u04AF\u043B\u0436\u044D\u044D\u0433\u044D\u044D\u0440 \u0441\u043E\u0440\u044C"),
             React.createElement("p", { className: "mt-1 opacity-70" }, "\u041D\u0438\u0439\u0433\u044D\u043C \u0441\u0443\u0434\u043B\u0430\u043B X")),
-        React.createElement("div", { className: "grid gap-4 sm:grid-cols-2 lg:grid-cols-3" }, CHAPTERS.map(c => React.createElement("button", { key: c.id, onClick: () => open(c), className: "text-left rounded-2xl border-2 border-indigo-900 bg-white text-slate-900 p-5 hover:bg-amber-100 focus:ring-4 focus:ring-amber-400" },
+        React.createElement("div", { className: "grid gap-4 sm:grid-cols-2 lg:grid-cols-3" }, chapters.map(c => React.createElement("button", { key: c.id, onClick: () => open(c), className: "text-left rounded-2xl border-2 border-indigo-900 bg-white text-slate-900 p-5 hover:bg-amber-100 focus:ring-4 focus:ring-amber-400" },
             React.createElement("div", { className: "text-4xl mb-3" }, c.icon),
             React.createElement("h2", { className: "text-xl font-extrabold" },
                 c.id,
                 ". ",
-                c.title))))) : React.createElement(React.Fragment, null,
+                c.title)))),
+        React.createElement(BookImport, { onSave: c => update({ ...custom, ...c }), onClear: () => update({}) })) : React.createElement(React.Fragment, null,
         React.createElement("button", { className: "underline font-bold mb-4", onClick: () => playing === null ? setChapter(null) : setPlaying(null) }, playing === null ? "Нүүр хуудас" : "Бүлэг рүү буцах"),
         React.createElement("h1", { className: "text-3xl font-black mb-4" },
             chapter.id,
@@ -250,7 +350,8 @@ function App() {
                     i + 1),
                 React.createElement("br", null),
                 p.words.length,
-                " \u04AF\u0433, \u0436\u0438\u0448\u044D\u044D \u04E9\u0433\u04E9\u0433\u0434\u04E9\u043B"),
+                " \u04AF\u0433, ",
+                custom[chapter.id] ? "номоос" : "жишээ өгөгдөл"),
             React.createElement("button", { className: btn, onClick: () => setPlaying(i) }, "\u0422\u043E\u0433\u043B\u043E\u0445")))
             : React.createElement(Game, { key: chapter.id + "-" + playing, puzzle: list[playing] })));
 }
